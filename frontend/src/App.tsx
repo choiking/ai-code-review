@@ -12,6 +12,11 @@ type TreeState = Map<string, NodeData>;
 
 function useServerUI() {
   const [nodes, setNodes] = useState<TreeState>(new Map());
+  // ISSUE (original): The client had no rootId and instead scanned every node on
+  // every render to find unreferenced nodes, causing detached nodes to leak onto
+  // the screen as rogue top-level roots.
+  // FIX: Track the explicit rootId pushed by the server via `{ type: "root", id }`.
+  const [rootId, setRootId] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const sendEvent = useCallback(
@@ -24,11 +29,12 @@ function useServerUI() {
   );
 
   useEffect(() => {
-    const ws = new WebSocket("ws://localhost:3001");
+    const ws = new WebSocket("ws://localhost:3000");
     wsRef.current = ws;
 
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
+      let nextRootId: string | null | undefined = undefined;
       setNodes((prev) => {
         const next = new Map(prev);
         const apply = (m: typeof msg) => {
@@ -36,12 +42,20 @@ function useServerUI() {
             next.set(m.id, { id: m.id, kind: m.kind, props: m.props, events: m.events, children: m.children });
           } else if (m.type === "update") {
             const existing = next.get(m.id);
-            if (existing) next.set(m.id, { ...existing, props: { ...existing.props, ...m.props } });
+            if (existing) {
+              next.set(m.id, {
+                ...existing,
+                props: { ...existing.props, ...m.props },
+                events: Array.isArray(m.events) ? m.events : existing.events,
+              });
+            }
           } else if (m.type === "children") {
             const existing = next.get(m.id);
             if (existing) next.set(m.id, { ...existing, children: m.children });
           } else if (m.type === "destroy") {
             next.delete(m.id);
+          } else if (m.type === "root") {
+            nextRootId = m.id ?? null;
           }
         };
         if (msg.type === "batch") {
@@ -51,12 +65,15 @@ function useServerUI() {
         }
         return next;
       });
+      if (nextRootId !== undefined) {
+        setRootId(nextRootId);
+      }
     };
 
     return () => ws.close();
   }, []);
 
-  return { nodes, sendEvent };
+  return { nodes, rootId, sendEvent };
 }
 
 // Input needs local state so typing is instant, but syncs when server pushes a value update.
@@ -141,22 +158,9 @@ function ServerNode({
 }
 
 export default function App() {
-  const { nodes, sendEvent } = useServerUI();
+  const { nodes, rootId, sendEvent } = useServerUI();
 
-  // Roots are nodes not referenced as a child of any other node.
-  const childIds = new Set<string>();
-  for (const node of nodes.values()) {
-    for (const childId of node.children) childIds.add(childId);
-  }
-  const roots = [...nodes.keys()].filter((id) => !childIds.has(id));
+  if (!rootId || !nodes.has(rootId)) return <p>Waiting for server...</p>;
 
-  if (nodes.size === 0) return <p>Waiting for server...</p>;
-
-  return (
-    <>
-      {roots.map((id) => (
-        <ServerNode key={id} id={id} nodes={nodes} sendEvent={sendEvent} />
-      ))}
-    </>
-  );
+  return <ServerNode id={rootId} nodes={nodes} sendEvent={sendEvent} />;
 }

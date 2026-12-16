@@ -15,6 +15,12 @@ class Component {
     this._eventHandlers = new Map();
     this._children = [];
     this._created = false;
+    // ISSUE (original): No destroyed flag existed, so calling destroy() twice
+    // emitted duplicate destroy messages and mutations on destroyed nodes failed
+    // silently or corrupted client state.
+    // FIX: Track destruction explicitly to make destroy() idempotent and fail fast
+    // on post-destroy mutations.
+    this._destroyed = false;
     // ISSUE (original): Prop updates required manually calling `.update()...flush()`,
     // which had three bugs: (1) calling setters without `.update()` silently drifted
     // server/client state, (2) forgetting `.flush()` stuck the component in update mode,
@@ -27,9 +33,16 @@ class Component {
     sdk._register(this);
   }
 
+  _assertAlive(action) {
+    if (this._destroyed) {
+      throw new Error(`Cannot ${action} on destroyed component ${this.id}`);
+    }
+  }
+
   // Sets a prop. Before initial creation, populates _props for the upcoming create
   // message; after creation, automatically queues a batched diff update.
   _setProp(key, val) {
+    this._assertAlive(`set prop "${key}"`);
     this._props[key] = val;
     if (this._created) {
       if (this._dirtyProps === null) {
@@ -49,6 +62,7 @@ class Component {
   // FIX: Validate arguments and support dynamic event registration/removal after
   // creation by syncing the updated event list in the next batch.
   on(event, handler) {
+    this._assertAlive(`bind event "${event}"`);
     if (typeof event !== "string" || !event) {
       throw new TypeError("Event name must be a non-empty string");
     }
@@ -65,6 +79,7 @@ class Component {
   }
 
   off(event) {
+    this._assertAlive(`unbind event "${event}"`);
     if (this._eventHandlers.delete(event) && this._created) {
       this._eventsDirty = true;
       this.sdk._scheduleUpdate(this);
@@ -74,13 +89,17 @@ class Component {
 
   // ISSUE (original): Calling children() multiple times in the same tick pushed
   // multiple deferred callbacks and sent redundant `children` messages, and there
-  // was no validation against invalid children or parent-child cycles.
+  // was no validation against invalid/destroyed children or parent-child cycles.
   // FIX: Validate child components, prevent cycles, and coalesce repeated calls
   // into a single `children` message per flush via `_childrenDirty`.
   children(...components) {
+    this._assertAlive("set children");
     for (const child of components) {
       if (!(child instanceof Component) || child.sdk !== this.sdk) {
         throw new TypeError("All children must be Component instances from the same SDK");
+      }
+      if (child._destroyed) {
+        throw new Error(`Cannot attach destroyed component ${child.id} as a child`);
       }
       if (child === this || this._wouldCreateCycle(child)) {
         throw new Error(`Circular component hierarchy detected for component ${this.id}`);
@@ -112,10 +131,12 @@ class Component {
   // Kept as backward-compatible no-ops since prop setters now auto-batch into
   // the SDK's microtask flush.
   update() {
+    this._assertAlive("update");
     return this;
   }
 
   flush() {
+    this._assertAlive("flush");
     return this;
   }
 
@@ -157,17 +178,47 @@ class Component {
   }
 
   _dispatch(event, payload) {
+    if (this._destroyed) return;
     const handler = this._eventHandlers.get(event);
     if (handler) handler(payload);
   }
 
-  destroy() {
+  // ISSUE (original): destroy() only deleted this single node, forcing callers
+  // to manually destroy every descendant in the right order (causing leaks and
+  // duplicate destroy messages when deleting edited items). Worse, destroying a
+  // component before its first flush still sent a wasted `create` then `destroy`.
+  // FIX: Make destroy() idempotent and cascading by default (destroying all
+  // current children), and skip wire messages entirely if never created on client.
+  destroy({ cascade = true } = {}) {
+    if (this._destroyed) return;
+    this._destroyed = true;
+
+    const childrenToDestroy = this._children;
+    this._children = [];
+
+    if (cascade) {
+      for (const child of childrenToDestroy) {
+        child.destroy({ cascade: true });
+      }
+    }
+
+    this._eventHandlers.clear();
+    this._dirtyProps = null;
+    this._childrenDirty = false;
+    this._eventsDirty = false;
     this.sdk._registry.delete(this.id);
-    // Schedule the destroy into the batch so it is always sent atomically
-    // alongside any creates/children updates triggered in the same event cycle.
-    this.sdk._scheduleCallback(() => {
-      this.sdk._send({ type: "destroy", id: this.id });
-    });
+    this.sdk._pendingUpdates.delete(this);
+
+    if (this.sdk._root === this) {
+      this.sdk._root = null;
+      this.sdk._rootDirty = true;
+      this.sdk._scheduleFlush();
+    }
+
+    // Only notify the client if this node was actually sent in a prior `create`.
+    if (this._created) {
+      this.sdk._scheduleDestroy(this.id);
+    }
   }
 }
 
@@ -213,7 +264,9 @@ class SDK {
     this._registry = new Map();
     this._pendingCreates = [];
     this._pendingUpdates = new Set();
-    this._pendingCallbacks = [];
+    this._pendingDestroys = [];
+    this._root = null;
+    this._rootDirty = false;
     this._flushScheduled = false;
     // ISSUE (original): `_batchBuffer` was never initialized in the constructor,
     // leaving it `undefined`. In `_send()`, `this._batchBuffer !== null` evaluated
@@ -224,6 +277,27 @@ class SDK {
 
     this._onMessage = (rawData) => this._handleMessage(rawData);
     ws.on("message", this._onMessage);
+  }
+
+  // ISSUE (original): The SDK had no explicit root concept; the frontend guessed
+  // roots by scanning all nodes for unreferenced IDs. Any detached node immediately
+  // rendered as an orphaned top-level element, forcing app code to destroy/recreate
+  // nodes whenever swapping children.
+  // FIX: Explicit mount(component) designates the single root node rendered by the client.
+  mount(component) {
+    if (this._disposed) return this;
+    if (component !== null) {
+      if (!(component instanceof Component) || component.sdk !== this) {
+        throw new TypeError("mount() requires a Component created by this SDK (or null)");
+      }
+      if (component._destroyed) {
+        throw new Error(`Cannot mount destroyed component ${component.id}`);
+      }
+    }
+    this._root = component;
+    this._rootDirty = true;
+    this._scheduleFlush();
+    return this;
   }
 
   // ISSUE (original): JSON parsing and event handler execution shared a single
@@ -270,10 +344,9 @@ class SDK {
     this._scheduleFlush();
   }
 
-  // Schedules a callback to run after creates and updates in the current flush.
-  _scheduleCallback(cb) {
+  _scheduleDestroy(id) {
     if (this._disposed) return;
-    this._pendingCallbacks.push(cb);
+    this._pendingDestroys.push(id);
     this._scheduleFlush();
   }
 
@@ -290,7 +363,8 @@ class SDK {
       // Drop queued mutations if the connection is already closed/disposed.
       this._pendingCreates.length = 0;
       this._pendingUpdates.clear();
-      this._pendingCallbacks.length = 0;
+      this._pendingDestroys.length = 0;
+      this._rootDirty = false;
       return;
     }
 
@@ -299,7 +373,9 @@ class SDK {
 
     try {
       // 1. Topological sort (post-order DFS) so children are created before parents.
-      const pending = this._pendingCreates.splice(0);
+      // Skip any component destroyed before its initial flush so we never emit
+      // wasted `create` + `destroy` pairs.
+      const pending = this._pendingCreates.splice(0).filter((c) => !c._destroyed);
       const pendingSet = new Set(pending);
       const visited = new Set();
       const sorted = [];
@@ -320,12 +396,24 @@ class SDK {
       const updates = Array.from(this._pendingUpdates);
       this._pendingUpdates.clear();
       for (const c of updates) {
-        if (c._created) c._flushUpdates();
+        if (c._created && !c._destroyed) c._flushUpdates();
       }
 
-      // 3. Run deferred callbacks (e.g. destroys).
-      const callbacks = this._pendingCallbacks.splice(0);
-      for (const cb of callbacks) cb();
+      // 3. Emit explicit root assignment after creates so the root node is guaranteed
+      // to exist on the client before it is mounted.
+      if (this._rootDirty) {
+        this._rootDirty = false;
+        this._send({
+          type: "root",
+          id: this._root ? this._root.id : null,
+        });
+      }
+
+      // 4. Emit destroys after parents have detached outgoing children.
+      const destroys = this._pendingDestroys.splice(0);
+      for (const id of destroys) {
+        this._send({ type: "destroy", id });
+      }
 
       batch = this._batchBuffer;
     } finally {
@@ -367,7 +455,9 @@ class SDK {
     this._registry.clear();
     this._pendingCreates.length = 0;
     this._pendingUpdates.clear();
-    this._pendingCallbacks.length = 0;
+    this._pendingDestroys.length = 0;
+    this._root = null;
+    this._rootDirty = false;
     this._batchBuffer = null;
   }
 
