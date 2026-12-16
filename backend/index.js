@@ -1,7 +1,15 @@
 const { WebSocketServer } = require("ws");
 const { SDK } = require("./sdk");
 
-const wss = new WebSocketServer({ port: 3001 });
+const PORT = Number(process.env.PORT) || 3000;
+// ISSUE (original): No payload size limit or error handler on the WebSocketServer,
+// allowing arbitrarily large frames and unhandled 'error' events that crash Node.
+// FIX: Cap incoming frame size (64 KB) and handle server/socket errors explicitly.
+const wss = new WebSocketServer({ port: PORT, maxPayload: 64 * 1024 });
+
+wss.on("error", (err) => {
+  console.error("WebSocket server error:", err);
+});
 
 wss.on("connection", (ws) => {
   console.log("Client connected");
@@ -40,7 +48,9 @@ wss.on("connection", (ws) => {
     if (!text) return;
 
     currentInputValue = "";
-    input.update().value("").flush();
+    // Auto-batched prop update: no manual .update()...flush() needed, and this
+    // now ships in the exact same atomic WS batch as the new todo nodes below.
+    input.value("");
 
     const todo = { text };
     const label = sdk.text().text(text).style({ flex: "1" });
@@ -122,7 +132,15 @@ wss.on("connection", (ws) => {
     todo.container.destroy();
   }
 
-  ws.on("close", () => console.log("Client disconnected"));
+  ws.on("error", (err) => {
+    console.error("WebSocket client error:", err);
+  });
+
+  ws.on("close", () => {
+    console.log("Client disconnected");
+    // Release component registry, closures, and listeners for this session.
+    sdk.dispose();
+  });
 });
 
-console.log("WebSocket server running on ws://localhost:3001");
+console.log(`WebSocket server running on ws://localhost:${PORT}`);
